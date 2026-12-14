@@ -33,10 +33,13 @@ be mistaken for the new capability. Tickets repeat the negotiated capability.
   UDP socket and `stun.nextcloud.com:3478` plus its alternate endpoints. If the
   default service fails, try Douyu, Bilibili, Mango TV, Xiaomi, Cloudflare,
   EasyVoIP, Nextcloud (UDP 443) and Google. Resolve the names concurrently,
-  then use one fresh retained socket until two distinct endpoints answer,
+  then use one fresh retained socket for at least two distinct endpoints,
   without requiring OTHER-ADDRESS. Give each destination up to 500 ms on
-  the first pass and 850 ms on retries within the same budget. A single
-  responding destination is insufficient. Each discovery phase is bounded
+  the first pass and 850 ms on mandatory retries within the same budget.
+  For 60 seconds, prefer responsive fallback servers by latency and move
+  failed ones to the end. A failed primary goes after the pool for the same
+  period. These process-local hints never cache mapped addresses or ports.
+  A single responding destination is insufficient. Each discovery phase is bounded
   (primary: at most seven seconds including DNS; fallback: six seconds), and
   the enclosing session deadline still applies. Explicit diagnostic endpoints
   never fall back to public services.
@@ -48,18 +51,23 @@ be mistaken for the new capability. Tickets repeat the negotiated capability.
 - `progress`: optional secret-free observations and bounded structured reasons
   carried inside the existing signed Error string, without altering Plan/Ticket.
 
-The mandatory two STUN destinations and optional crossed IP/port observations
-share six seconds; each optional observation has at most 500 ms. TCP NAT type
-never vetoes this independent UDP path. Prediction needs at least three valid
-observations for the same public IP, a port span of 1..5, and strictly increasing
-or decreasing ports. Alternating destination-specific pools are not predictable.
-This is a conservative heuristic, not proof that a gateway will allocate its next
-port deterministically.
+Two identical mappings need no extra destinations. For changing mappings the
+primary uses crossed IP/port observations. The fallback pool can also sample
+up to four distinct destinations, stopping at three if prediction is possible.
+Optional samples use at most 500 ms each and one second total inside the
+existing six seconds. Failure to supplement preserves the usable samples.
+TCP NAT type never vetoes this independent UDP path. Prediction needs at least
+three valid observations for the same public IP, a port span of 1..5, and
+strictly increasing or decreasing ports. Alternating destination-specific pools
+are not predictable. A gateway may still allocate its next port differently.
 
 Each endpoint can add at most four authenticated TCP source observations within
-a shared two-second budget. The server verifies the device signature and session
-membership before admitting an IP, and retains at most four public exits per
-participant, only for that session. STUN addresses alone never prove ownership.
+a shared two-second budget. Keep the default route, skip duplicate or unusable
+adapter addresses and prioritize physical addresses seen in STUN. Stop once
+signed responses cover every observed UDP exit. The server verifies the device
+signature and session membership before admitting an IP, and retains at most
+four public exits per participant, only for that session. STUN addresses alone
+never prove ownership.
 Unverified UDP exits are removed; an empty result ends this bounded attempt. UDP-only egress that authenticated TCP cannot observe is an
 explicit coverage limit. Port deltas are never combined across public IPs.
 
@@ -94,6 +102,15 @@ success for two points. Scores are bounded at -10..10 and reset after exhausting
 eligible choices. Polling does not penalize again; confirmation consumes the
 session, so it cannot be rewarded twice. Password/confirmation still follows the
 secure handshake normally. Diagnostic UDP or KCP echoes never reward history.
+
+When both sides are behind NAT with changing, unpredictable ports, the five frp
+families have no eligible WAN plan. Learning a peer-reflexive address needs
+an authenticated packet to reach the peer first. It cannot by itself solve
+this case. Keep the on-link attempt and the user's relay choice. Do not expand
+the packet budget or accept an unverified exit. The client records phase
+durations and the failed phase in its last 20 round summaries to distinguish
+missing STUN evidence from peer coordination, UDP, KCP or identity failures.
+The final failed phase includes the time spent closing the round.
 
 ## Authentication and hard bounds
 

@@ -1,8 +1,9 @@
 use anyhow::{bail, ensure, Context, Result};
 use sodiumoxide::randombytes::randombytes;
 use std::{
+    collections::HashMap,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use tokio::{
@@ -22,6 +23,33 @@ const FALLBACK_SERVERS: &[&str] = &[
     "stun.l.google.com:19302",
 ];
 
+// Only the built-in server names are recorded. Never reuse an address or a
+// mapping across attempts, even if the network changes during the cooldown.
+const HEALTH_TTL: Duration = Duration::from_secs(60);
+#[derive(Default)]
+struct Health(Mutex<HashMap<String, (Instant, Option<Duration>)>>);
+
+impl Health {
+    fn record(&self, server: &str, latency: Option<Duration>) {
+        self.0.lock().unwrap().insert(server.to_owned(), (Instant::now(), latency));
+    }
+
+    fn failed(&self, server: &str) -> bool {
+        matches!(self.0.lock().unwrap().get(server), Some((at, None)) if at.elapsed() < HEALTH_TTL)
+    }
+
+    fn order(&self, servers: &mut [&str], now: Instant) {
+        let records = self.0.lock().unwrap();
+        // Stable sort preserves the configured priority on a cold start.
+        servers.sort_by_key(|name| match records.get(*name) {
+            Some((at, latency)) if now.saturating_duration_since(*at) < HEALTH_TTL => {
+                latency.map_or((2, 0), |d| (0, d.as_millis()))
+            }
+            _ => (1, 0),
+        });
+    }
+}
+
 pub async fn discover(server: &str) -> Result<(Arc<UdpSocket>, Vec<SocketAddr>)> {
     discover_with_fallback(server, false).await
 }
@@ -31,20 +59,37 @@ pub async fn discover_profile(server: &str) -> Result<(Arc<UdpSocket>, Vec<Socke
 }
 
 async fn discover_with_fallback(server: &str, characterize: bool) -> Result<(Arc<UdpSocket>, Vec<SocketAddr>)> {
-    match discover_inner(server, characterize).await {
-        Ok(result) => Ok(result),
-        Err(error) if server == crate::STUN_SERVER => {
-            log::trace!("default STUN discovery failed: {error:#}");
-            discover_fallback(FALLBACK_SERVERS)
-                .await.with_context(|| format!("primary STUN {server} failed: {error:#}; fallback discovery failed"))
+    if server != crate::STUN_SERVER {
+        return discover_inner(server, characterize).await;
+    }
+    static HEALTH: OnceLock<Health> = OnceLock::new();
+    let health = HEALTH.get_or_init(Health::default);
+    let primary = async {
+        let started = Instant::now();
+        let result = discover_inner(server, characterize).await;
+        health.record(server, result.as_ref().ok().map(|_| started.elapsed()));
+        result
+    };
+    let fallback = discover_fallback(FALLBACK_SERVERS, characterize, health);
+    // Demote failures temporarily, but keep both paths available on every attempt.
+    if health.failed(server) {
+        match fallback.await {
+            Ok(result) => Ok(result),
+            Err(error) => primary.await.with_context(|| format!("STUN fallback failed: {error:#}; primary STUN {server} failed")),
         }
-        Err(error) => Err(error),
+    } else {
+        match primary.await {
+            Ok(result) => Ok(result),
+            Err(error) => fallback.await.with_context(|| format!("primary STUN {server} failed: {error:#}; fallback discovery failed")),
+        }
     }
 }
 
-async fn discover_fallback(servers: &[&str]) -> Result<(Arc<UdpSocket>, Vec<SocketAddr>)> {
+async fn discover_fallback(servers: &[&str], characterize: bool, health: &Health) -> Result<(Arc<UdpSocket>, Vec<SocketAddr>)> {
     let socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
-    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut deadline = Instant::now() + Duration::from_secs(6);
+    let mut servers = servers.to_vec();
+    health.order(&mut servers, Instant::now());
     let resolve_by = Instant::now() + Duration::from_secs(1);
     let resolved = futures_util::future::join_all(servers.iter().map(|&server| async move {
         let endpoints = timeout_at(resolve_by, tokio::net::lookup_host(server)).await??;
@@ -52,16 +97,19 @@ async fn discover_fallback(servers: &[&str]) -> Result<(Arc<UdpSocket>, Vec<Sock
     })).await;
     let mut destinations = Vec::new();
     let mut failures = Vec::new();
-    for (server, result) in servers.iter().zip(resolved) {
+    for (server, result) in servers.into_iter().zip(resolved) {
         match result {
             Ok(mut endpoints) => {
-                if let Some(addr) = endpoints.find(|a| a.is_ipv4() && !destinations.contains(a)) {
-                    destinations.push(addr);
+                if let Some(addr) = endpoints.find(|a| a.is_ipv4() && !destinations.iter().any(|(_, target)| target == a)) {
+                    destinations.push((server, addr));
                 } else {
                     failures.push(format!("{server}: no distinct IPv4 destination"));
                 }
             }
-            Err(error) => failures.push(format!("{server}: {error:#}")),
+            Err(error) => {
+                health.record(server, None);
+                failures.push(format!("{server}: {error:#}"));
+            }
         }
     }
     // Give every destination a turn before retrying a silent one. Keep a single
@@ -76,23 +124,35 @@ async fn discover_fallback(servers: &[&str]) -> Result<(Arc<UdpSocket>, Vec<Sock
             Duration::from_millis(850)
         };
         let mut retry = Vec::new();
-        for target in destinations {
-            if Instant::now() >= deadline { break; }
-            let by = deadline.min(Instant::now() + attempt);
+        for (server, target) in destinations {
+            let started = Instant::now();
+            if started >= deadline { break; }
+            let limit = if addresses.len() >= 2 { Duration::from_millis(500) } else { attempt };
+            let by = deadline.min(started + limit);
             match binding(&socket, target, by).await {
                 Ok((mapped, _)) => {
+                    health.record(server, Some(started.elapsed()));
                     addresses.push(mapped);
-                    if addresses.len() == 2 { return Ok((socket, addresses)); }
+                    if addresses.len() == 2 {
+                        if !characterize || addresses[0] == addresses[1] { return Ok((socket, addresses)); }
+                        // Optional observations cannot consume a fresh discovery budget.
+                        deadline = deadline.min(Instant::now() + Duration::from_secs(1));
+                    } else if addresses.len() == 4
+                        || (addresses.len() == 3 && !crate::strategy::predictions(&addresses, 10).is_empty()) {
+                        return Ok((socket, addresses));
+                    }
                 }
                 Err(error) => {
+                    if by == started + limit { health.record(server, None); }
                     if round == 0 { failures.push(format!("{target}: {error:#}")); }
-                    retry.push(target);
+                    retry.push((server, target));
                 }
             }
         }
         if retry.is_empty() || Instant::now() >= deadline { break; }
         destinations = retry;
     }
+    if addresses.len() >= 2 { return Ok((socket, addresses)); }
     bail!("STUN needs two distinct responding destinations (got {}): {}", addresses.len(), failures.join("; "))
 }
 
@@ -110,7 +170,7 @@ async fn discover_inner(server: &str, characterize: bool) -> Result<(Arc<UdpSock
     let (second, _) = binding(&socket, other, deadline).await
         .with_context(|| format!("STUN {server} alternate {other}"))?;
     let mut addresses = vec![first, second];
-    if characterize && endpoint.ip() != other.ip() && endpoint.port() != other.port() {
+    if characterize && first != second && endpoint.ip() != other.ip() && endpoint.port() != other.port() {
         // RFC 5780's two alternate IP/port combinations provide fresh destinations.
         // Repeating a binding to the same destination would not sample NAT allocation.
         // Optional samples never turn a working two-observation discovery into failure.
@@ -149,7 +209,9 @@ async fn binding(
             if source != target || n < 20 || buffer[8..20] != request[8..20] {
                 continue;
             }
-            return parse(&buffer[..n]);
+            let (mapped, alternate) = parse(&buffer[..n])?;
+            ensure!(crate::candidates::public_ip(mapped.ip()) && mapped.port() != 0, "invalid public STUN mapping");
+            return Ok((mapped, alternate));
         }
         ensure!(Instant::now() < deadline, "STUN deadline exceeded");
     }
@@ -201,7 +263,7 @@ fn parse(data: &[u8]) -> Result<(SocketAddr, Option<SocketAddr>)> {
 mod tests {
     use super::*;
 
-    async fn basic_server() -> (String, tokio::task::JoinHandle<u16>) {
+    async fn basic_server(mapped: Option<u16>) -> (String, tokio::task::JoinHandle<u16>) {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let endpoint = socket.local_addr().unwrap().to_string();
         let task = tokio::spawn(async move {
@@ -213,7 +275,7 @@ mod tests {
             let mut response = vec![1, 1, 0, 12];
             response.extend_from_slice(&buf[4..20]);
             response.extend_from_slice(&[0, 1, 0, 8, 0, 1]);
-            response.extend_from_slice(&source.port().to_be_bytes());
+            response.extend_from_slice(&mapped.unwrap_or(source.port()).to_be_bytes());
             response.extend_from_slice(&[192, 0, 2, 1]);
             socket.send_to(&response, source).await.unwrap();
             source.port()
@@ -228,13 +290,13 @@ mod tests {
         for _ in 0..FALLBACK_SERVERS.len() - 2 {
             silent.push(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         }
-        let (a, first) = basic_server().await;
-        let (b, second) = basic_server().await;
+        let (a, first) = basic_server(None).await;
+        let (b, second) = basic_server(None).await;
         let mut servers: Vec<_> = silent.iter().map(|s| s.local_addr().unwrap().to_string()).collect();
         servers.extend([a, b]);
         let names: Vec<_> = servers.iter().map(String::as_str).collect();
         let started = Instant::now();
-        let (socket, addresses) = discover_fallback(&names).await.unwrap();
+        let (socket, addresses) = discover_fallback(&names, true, &Health::default()).await.unwrap();
         let port = socket.local_addr().unwrap().port();
         assert_eq!(addresses.len(), 2);
         assert_eq!(addresses[0], addresses[1]);
@@ -246,10 +308,65 @@ mod tests {
     #[tokio::test]
     async fn one_responding_destination_cannot_be_reported_as_two_observations() {
         crate::init().unwrap();
-        let (a, server) = basic_server().await;
-        let error = discover_fallback(&[&a, &a]).await.unwrap_err();
+        let (a, server) = basic_server(None).await;
+        let error = discover_fallback(&[&a, &a], true, &Health::default()).await.unwrap_err();
         assert!(error.to_string().contains("got 1"));
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fallback_samples_only_until_the_mapping_has_enough_evidence() {
+        crate::init().unwrap();
+        for (characterize, ports, expected, predictable) in [
+            (false, [5000, 5001, 5002, 5003], 2, false),
+            (true, [5000, 5000, 5001, 5002], 2, false),
+            (true, [5000, 5002, 5004, 5006], 3, true),
+            (true, [5000, 5001, 5000, 5001], 4, false),
+        ] {
+            let mut servers = Vec::new();
+            for port in ports { servers.push(basic_server(Some(port)).await); }
+            let names: Vec<_> = servers.iter().map(|(name, _)| name.as_str()).collect();
+            let (socket, mapped) = discover_fallback(&names, characterize, &Health::default()).await.unwrap();
+            assert_eq!(mapped.iter().map(SocketAddr::port).collect::<Vec<_>>(), ports[..expected]);
+            assert_eq!(!crate::strategy::predictions(&mapped, 10).is_empty(), predictable);
+            for (index, (_, server)) in servers.into_iter().enumerate() {
+                if index < expected { assert_eq!(server.await.unwrap(), socket.local_addr().unwrap().port()); }
+                else { server.abort(); }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unavailable_optional_samples_preserve_the_first_two_mappings() {
+        crate::init().unwrap();
+        let (a, _) = basic_server(Some(5000)).await;
+        let (b, _) = basic_server(Some(5001)).await;
+        let (invalid, _) = basic_server(Some(0)).await;
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let names = [&a[..], &b, &invalid, &silent.local_addr().unwrap().to_string()];
+        let started = Instant::now();
+        let (_, mapped) = discover_fallback(&names, true, &Health::default()).await.unwrap();
+        assert_eq!(mapped.iter().map(SocketAddr::port).collect::<Vec<_>>(), [5000, 5001]);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn recent_stun_successes_take_priority_without_permanently_excluding_a_server() {
+        let health = Health::default();
+        let mut names = ["silent", "unknown", "slow", "fast"];
+        health.record("silent", None);
+        health.record("slow", Some(Duration::from_millis(200)));
+        health.record("fast", Some(Duration::from_millis(10)));
+        assert!(health.failed("silent"));
+        health.order(&mut names, Instant::now());
+        assert_eq!(names, ["fast", "slow", "unknown", "silent"]);
+        health.record("silent", Some(Duration::from_millis(1)));
+        assert!(!health.failed("silent"));
+        health.order(&mut names, Instant::now());
+        assert_eq!(names[0], "silent");
+        let mut cold = ["unknown", "slow", "fast", "silent"];
+        health.order(&mut cold, Instant::now() + HEALTH_TTL);
+        assert_eq!(cold, ["unknown", "slow", "fast", "silent"]);
     }
 
     #[tokio::test]

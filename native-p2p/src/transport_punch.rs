@@ -3,7 +3,7 @@ use crate::candidates::{self, Candidates, Interface};
 use std::net::{IpAddr, Ipv4Addr};
 
 // Separate from the legacy RPC: only native UDP source observations bind physical addresses.
-async fn observe(session: &Session, source: Option<Ipv4Addr>, limit: Duration) -> Result<()> {
+async fn observe(session: &Session, source: Option<Ipv4Addr>, limit: Duration) -> Result<IpAddr> {
     timeout(limit, async {
         let target = tokio::net::lookup_host(&session.endpoint).await?.find(SocketAddr::is_ipv4).context("no IPv4 coordinator")?;
         let socket = tokio::net::TcpSocket::new_v4()?;
@@ -20,21 +20,48 @@ async fn observe(session: &Session, source: Option<Ipv4Addr>, limit: Duration) -
         ensure!(message.version == crate::VERSION, "unknown native version");
         let response: Response = decode(&message.payload, &session.server)?;
         ensure!(response.nonce == request.nonce && now()?.abs_diff(response.time) <= 30, "native UDP response replay");
-        ensure!(matches!(response.reply, Reply::Observed(ip) if candidates::public_ip(ip)), "native UDP observation declined");
-        Ok(())
+        match response.reply {
+            Reply::Observed(ip) if candidates::public_ip(ip) => Ok(ip),
+            _ => bail!("native UDP observation declined"),
+        }
     }).await?
 }
 
+fn exit_sources(interfaces: &[Interface], addresses: &[SocketAddr]) -> [Option<Ipv4Addr>; 4] {
+    // Keep the OS route and give a directly observed physical address priority
+    // even if it was enumerated after several aliases or link-local addresses.
+    let mut sources = [None; 4];
+    let mut next = 1;
+    for direct in [true, false] {
+        for interface in interfaces {
+            let ip = interface.address;
+            if ip.is_unspecified() || ip.is_loopback() || ip.is_link_local() || ip.is_multicast()
+                || ip.is_broadcast() || ip.octets()[0] == 0 || ip.octets()[0] >= 240
+                || sources.contains(&Some(ip))
+                || addresses.iter().any(|a| a.ip() == IpAddr::V4(ip)) != direct { continue; }
+            sources[next] = Some(ip);
+            next += 1;
+            if next == sources.len() { return sources; }
+        }
+    }
+    sources
+}
+
 impl Session {
-    async fn observe_exits(&self, interfaces: &[Interface]) {
-        let mut sources = vec![None];
-        for interface in interfaces.iter().take(3) { sources.push(Some(interface.address)); }
-        while sources.len() < 4 { sources.push(None); }
+    async fn observe_exits(&self, interfaces: &[Interface], addresses: &[SocketAddr]) {
+        let sources = exit_sources(interfaces, addresses);
+        let mut remaining = addresses.iter().map(SocketAddr::ip).collect::<std::collections::BTreeSet<_>>();
         let deadline = self.deadline.min(Instant::now() + Duration::from_secs(2));
         let mut pending = futures_util::stream::FuturesUnordered::new();
         for source in sources { pending.push(observe(self, source, deadline.saturating_duration_since(Instant::now()))); }
         while let Some(result) = pending.next().await {
-            if let Err(e) = result { log::trace!("native UDP optional exit observation: {e}"); }
+            match result {
+                Ok(ip) => {
+                    remaining.remove(&ip);
+                    if remaining.is_empty() { break; }
+                }
+                Err(e) => log::trace!("native UDP optional exit observation: {e}"),
+            }
         }
     }
 
@@ -60,7 +87,8 @@ impl Session {
         timeout_at(deadline, async {
             report(&observer, Progress::Stage("network"));
             let (socket, addresses) = crate::stun::discover_profile(stun_server).await?;
-            self.observe_exits(interfaces).await;
+            report(&observer, Progress::Stage("exits"));
+            self.observe_exits(interfaces, &addresses).await;
             let port = socket.local_addr()?.port();
             let direct = addresses.iter().find(|a| a.port() == port && interfaces.iter().any(|i| IpAddr::V4(i.address) == a.ip())).copied();
             let candidates = Candidates { public: addresses, local: candidates::local(interfaces, port), direct };
@@ -88,5 +116,19 @@ impl Session {
             };
             Ok((socket, peer, plan.behavior))
         }).await?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_checks_keep_default_route_and_distinct_usable_adapters() {
+        let interfaces = ["169.254.1.2", "10.1.0.2", "10.1.0.2", "192.168.0.3", "10.2.0.3", "192.0.2.5"]
+            .map(|ip| Interface { address: ip.parse().unwrap(), prefix: 24 });
+        let sources = exit_sources(&interfaces, &["192.0.2.5:5000".parse().unwrap()]);
+        assert_eq!(sources, [None, Some(interfaces[5].address), Some(interfaces[1].address), Some(interfaces[3].address)]);
+        assert_eq!(exit_sources(&[], &[]), [None; 4]);
     }
 }
