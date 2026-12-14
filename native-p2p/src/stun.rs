@@ -11,6 +11,16 @@ use tokio::{
 };
 
 const COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
+const FALLBACK_SERVERS: &[&str] = &[
+    "stun.douyucdn.cn:18000",
+    "stun.chat.bilibili.com:3478",
+    "stun.hitv.com:3478",
+    "stun.miwifi.com:3478",
+    "stun.cloudflare.com:3478",
+    "stun.easyvoip.com:3478",
+    "stun.nextcloud.com:443",
+    "stun.l.google.com:19302",
+];
 
 pub async fn discover(server: &str) -> Result<(Arc<UdpSocket>, Vec<SocketAddr>)> {
     discover_with_fallback(server, false).await
@@ -25,10 +35,7 @@ async fn discover_with_fallback(server: &str, characterize: bool) -> Result<(Arc
         Ok(result) => Ok(result),
         Err(error) if server == crate::STUN_SERVER => {
             log::trace!("default STUN discovery failed: {error:#}");
-            discover_fallback(&[
-                "stun.cloudflare.com:3478", "stun.l.google.com:19302",
-                "stun.easyvoip.com:3478", "stun.nextcloud.com:443",
-            ])
+            discover_fallback(FALLBACK_SERVERS)
                 .await.with_context(|| format!("primary STUN {server} failed: {error:#}; fallback discovery failed"))
         }
         Err(error) => Err(error),
@@ -61,10 +68,17 @@ async fn discover_fallback(servers: &[&str]) -> Result<(Arc<UdpSocket>, Vec<Sock
     // reader on the retained socket and never count a successful endpoint twice.
     let mut addresses = Vec::new();
     for round in 0..3 {
+        // Leave room for every destination even after a full second of DNS.
+        // Later rounds give slow paths the normal binding timeout.
+        let attempt = if round == 0 {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_millis(850)
+        };
         let mut retry = Vec::new();
         for target in destinations {
             if Instant::now() >= deadline { break; }
-            let by = deadline.min(Instant::now() + Duration::from_millis(850));
+            let by = deadline.min(Instant::now() + attempt);
             match binding(&socket, target, by).await {
                 Ok((mapped, _)) => {
                     addresses.push(mapped);
@@ -208,22 +222,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fallback_survives_a_silent_server_without_rebinding_or_alternate_attributes() {
+    async fn fallback_reaches_the_last_two_servers_on_the_same_socket_within_budget() {
         crate::init().unwrap();
-        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let silent2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut silent = Vec::new();
+        for _ in 0..FALLBACK_SERVERS.len() - 2 {
+            silent.push(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        }
         let (a, first) = basic_server().await;
         let (b, second) = basic_server().await;
+        let mut servers: Vec<_> = silent.iter().map(|s| s.local_addr().unwrap().to_string()).collect();
+        servers.extend([a, b]);
+        let names: Vec<_> = servers.iter().map(String::as_str).collect();
         let started = Instant::now();
-        let (socket, addresses) = discover_fallback(&[
-            &silent.local_addr().unwrap().to_string(), &silent2.local_addr().unwrap().to_string(), &a, &b,
-        ]).await.unwrap();
+        let (socket, addresses) = discover_fallback(&names).await.unwrap();
         let port = socket.local_addr().unwrap().port();
         assert_eq!(addresses.len(), 2);
         assert_eq!(addresses[0], addresses[1]);
         assert_eq!(first.await.unwrap(), port);
         assert_eq!(second.await.unwrap(), port);
-        assert!(started.elapsed() < Duration::from_secs(4));
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[tokio::test]
