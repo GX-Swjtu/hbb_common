@@ -31,8 +31,9 @@ be mistaken for the new capability. Tickets repeat the negotiated capability.
   sealed probe keys, replay/quota checks and one session lease per device.
 - `stun`: two to four distinct IPv4 destination observations using one retained
   UDP socket and `stun.nextcloud.com:3478` plus its alternate endpoints. If the
-  default service fails, Cloudflare and Google STUN provide two observations on
-  a fresh retained socket without requiring OTHER-ADDRESS support. A single
+  default service fails, try Cloudflare, Google, EasyVoIP and Nextcloud (UDP
+  443) in rotation. Resolve the names concurrently, then use one fresh retained
+  socket until two distinct endpoints answer, without requiring OTHER-ADDRESS. A single
   responding destination is insufficient. Each discovery phase is bounded
   (primary: at most seven seconds including DNS; fallback: six seconds), and
   the enclosing session deadline still applies. Explicit diagnostic endpoints

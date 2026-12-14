@@ -25,7 +25,10 @@ async fn discover_with_fallback(server: &str, characterize: bool) -> Result<(Arc
         Ok(result) => Ok(result),
         Err(error) if server == crate::STUN_SERVER => {
             log::trace!("default STUN discovery failed: {error:#}");
-            discover_fallback(&["stun.cloudflare.com:3478", "stun.l.google.com:19302"])
+            discover_fallback(&[
+                "stun.cloudflare.com:3478", "stun.l.google.com:19302",
+                "stun.easyvoip.com:3478", "stun.nextcloud.com:443",
+            ])
                 .await.with_context(|| format!("primary STUN {server} failed: {error:#}; fallback discovery failed"))
         }
         Err(error) => Err(error),
@@ -35,25 +38,46 @@ async fn discover_with_fallback(server: &str, characterize: bool) -> Result<(Arc
 async fn discover_fallback(servers: &[&str]) -> Result<(Arc<UdpSocket>, Vec<SocketAddr>)> {
     let socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
     let deadline = Instant::now() + Duration::from_secs(6);
+    let resolve_by = Instant::now() + Duration::from_secs(1);
+    let resolved = futures_util::future::join_all(servers.iter().map(|&server| async move {
+        let endpoints = timeout_at(resolve_by, tokio::net::lookup_host(server)).await??;
+        Ok::<_, anyhow::Error>(endpoints)
+    })).await;
     let mut destinations = Vec::new();
-    let mut addresses = Vec::new();
     let mut failures = Vec::new();
-    for server in servers {
-        let result = async {
-            let resolve_by = deadline.min(Instant::now() + Duration::from_secs(1));
-            let endpoints = timeout_at(resolve_by, tokio::net::lookup_host(server)).await??;
-            let endpoint = endpoints.into_iter().find(|a| a.is_ipv4() && !destinations.contains(a))
-                .context("STUN has no distinct IPv4 destination")?;
-            destinations.push(endpoint);
-            let (mapped, _) = binding(&socket, endpoint, deadline).await?;
-            Ok::<_, anyhow::Error>(mapped)
-        }.await;
+    for (server, result) in servers.iter().zip(resolved) {
         match result {
-            Ok(mapped) => addresses.push(mapped),
+            Ok(mut endpoints) => {
+                if let Some(addr) = endpoints.find(|a| a.is_ipv4() && !destinations.contains(a)) {
+                    destinations.push(addr);
+                } else {
+                    failures.push(format!("{server}: no distinct IPv4 destination"));
+                }
+            }
             Err(error) => failures.push(format!("{server}: {error:#}")),
         }
-        if addresses.len() >= 2 { return Ok((socket, addresses)); }
-        if Instant::now() >= deadline { break; }
+    }
+    // Give every destination a turn before retrying a silent one. Keep a single
+    // reader on the retained socket and never count a successful endpoint twice.
+    let mut addresses = Vec::new();
+    for round in 0..3 {
+        let mut retry = Vec::new();
+        for target in destinations {
+            if Instant::now() >= deadline { break; }
+            let by = deadline.min(Instant::now() + Duration::from_millis(850));
+            match binding(&socket, target, by).await {
+                Ok((mapped, _)) => {
+                    addresses.push(mapped);
+                    if addresses.len() == 2 { return Ok((socket, addresses)); }
+                }
+                Err(error) => {
+                    if round == 0 { failures.push(format!("{target}: {error:#}")); }
+                    retry.push(target);
+                }
+            }
+        }
+        if retry.is_empty() || Instant::now() >= deadline { break; }
+        destinations = retry;
     }
     bail!("STUN needs two distinct responding destinations (got {}): {}", addresses.len(), failures.join("; "))
 }
@@ -187,16 +211,19 @@ mod tests {
     async fn fallback_survives_a_silent_server_without_rebinding_or_alternate_attributes() {
         crate::init().unwrap();
         let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let (a, first) = basic_server().await;
         let (b, second) = basic_server().await;
         let started = Instant::now();
-        let (socket, addresses) = discover_fallback(&[&silent.local_addr().unwrap().to_string(), &a, &b]).await.unwrap();
+        let (socket, addresses) = discover_fallback(&[
+            &silent.local_addr().unwrap().to_string(), &silent2.local_addr().unwrap().to_string(), &a, &b,
+        ]).await.unwrap();
         let port = socket.local_addr().unwrap().port();
         assert_eq!(addresses.len(), 2);
         assert_eq!(addresses[0], addresses[1]);
         assert_eq!(first.await.unwrap(), port);
         assert_eq!(second.await.unwrap(), port);
-        assert!(started.elapsed() < Duration::from_secs(6));
+        assert!(started.elapsed() < Duration::from_secs(4));
     }
 
     #[tokio::test]
