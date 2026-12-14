@@ -938,6 +938,17 @@ impl Config {
         }
     }
 
+    // Unit tests call real setters. Never read or overwrite the installed client's profile,
+    // even when an assertion panics before the test can restore its options.
+    #[cfg(test)]
+    pub fn path<P: AsRef<Path>>(p: P) -> PathBuf {
+        thread_local! {
+            static DIR: tempfile::TempDir = tempfile::tempdir().expect("create test config directory");
+        }
+        DIR.with(|dir| dir.path().join(p))
+    }
+
+    #[cfg(not(test))]
     pub fn path<P: AsRef<Path>>(p: P) -> PathBuf {
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
@@ -3087,10 +3098,11 @@ impl Status {
 }
 
 #[cfg(test)]
+pub(crate) static CONFIG_STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::{permanent_password::PERMANENT_PASSWORD_ENC_VERSION, *};
-
-    static CONFIG_STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     struct ConfigStateTestGuard {
         original_config: Config,

@@ -625,6 +625,7 @@ mod tests {
 
     #[test]
     fn test_check_ws() {
+        let _guard = crate::config::CONFIG_STATE_TEST_LOCK.lock().unwrap();
         let options = Config::get_options();
         // enable websocket
         Config::set_option(keys::OPTION_ALLOW_WEBSOCKET.to_string(), "Y".to_string());
